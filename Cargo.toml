@@ -25,3 +25,5 @@ ctrlc = { version = "3", features = ["termination"] }
 zenoh = { version = "1.10", features = ["shared-memory", "unstable"] }
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "ndarray", "api-20"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+prost.workspace = true
+cev-interfaces.workspace = true

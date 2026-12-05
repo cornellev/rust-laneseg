@@ -5,26 +5,14 @@
 //! The frame is REP-103 with its origin on the road below the left lens, and the grid is
 //! centred there.
 //!
-//! Wire format (little-endian): the same 32-byte header virtual-rgbd-sensor's occupancy grid
-//! uses and costmap-planner-rust's `decode_costmap` reads, then `size_x * size_y` cost bytes.
-//!
-//! | Offset | Size | Field |
-//! |---:|---:|---|
-//! | 0 | 4 | stamp seconds, `i32` (ZED image timestamp) |
-//! | 4 | 4 | stamp nanoseconds, `u32` |
-//! | 8 | 4 | `size_x` (cells forward), `u32` |
-//! | 12 | 4 | `size_y` (cells lateral), `u32` |
-//! | 16 | 4 | resolution in m/cell, `f32` |
-//! | 20 | 4 | `origin_x` in m, `f32` |
-//! | 24 | 4 | `origin_y` in m, `f32` |
-//! | 28 | 4 | reserved, zero |
+//! Wire format is `cev.interfaces.v1.OccupancyGrid`, frame `zed_left_ground`.
 use anyhow::{Result, ensure};
+use prost::Message;
 
 use crate::config::CostmapConfig;
 
 pub const COSTMAP_KEY_EXPR: &str = "cev/perception/lane_costmap";
-pub const COSTMAP_ENCODING: &str = "application/vnd.cornellev.costmap";
-pub const COSTMAP_HEADER_LEN: usize = 32;
+const FRAME: &str = "zed_left_ground";
 
 pub const FREE_SPACE: u8 = 0;
 pub const LETHAL_OBSTACLE: u8 = 254;
@@ -64,39 +52,36 @@ impl Costmap {
     }
 
     pub fn encode(&self, timestamp_ns: u64) -> Vec<u8> {
-        let mut out = Vec::with_capacity(COSTMAP_HEADER_LEN + self.data.len());
-        out.extend_from_slice(&((timestamp_ns / 1_000_000_000) as i32).to_le_bytes());
-        out.extend_from_slice(&((timestamp_ns % 1_000_000_000) as u32).to_le_bytes());
-        out.extend_from_slice(&self.size_x.to_le_bytes());
-        out.extend_from_slice(&self.size_y.to_le_bytes());
-        out.extend_from_slice(&self.resolution.to_le_bytes());
-        out.extend_from_slice(&self.origin_x.to_le_bytes());
-        out.extend_from_slice(&self.origin_y.to_le_bytes());
-        out.extend_from_slice(&[0; 4]);
-        out.extend_from_slice(&self.data);
-        out
+        cev_interfaces::OccupancyGrid {
+            header: Some(cev_interfaces::Header {
+                stamp_ns: timestamp_ns,
+                frame_id: FRAME.into(),
+                seq: 0,
+            }),
+            size_x: self.size_x,
+            size_y: self.size_y,
+            resolution_m: self.resolution,
+            origin_x: self.origin_x,
+            origin_y: self.origin_y,
+            data: self.data.clone().into(),
+        }
+        .encode_to_vec()
     }
 
     /// Returns `(timestamp_ns, costmap)`.
     pub fn decode(payload: &[u8]) -> Result<(u64, Self)> {
-        ensure!(payload.len() >= COSTMAP_HEADER_LEN, "costmap too short");
-        let u32_at = |o: usize| u32::from_le_bytes(payload[o..o + 4].try_into().unwrap());
-        let f32_at = |o: usize| f32::from_le_bytes(payload[o..o + 4].try_into().unwrap());
-        let (size_x, size_y) = (u32_at(8), u32_at(12));
-        ensure!(
-            payload.len() == COSTMAP_HEADER_LEN + size_x as usize * size_y as usize,
-            "costmap length does not match its size"
-        );
-        let stamp_ns = u32_at(0) as i32 as i64 as u64 * 1_000_000_000 + u32_at(4) as u64;
+        let msg = cev_interfaces::OccupancyGrid::decode(payload)?;
+        let cells = msg.size_x as usize * msg.size_y as usize;
+        ensure!(msg.data.len() == cells, "costmap length does not match its size");
         Ok((
-            stamp_ns,
+            msg.header.map(|h| h.stamp_ns).unwrap_or(0),
             Self {
-                size_x,
-                size_y,
-                resolution: f32_at(16),
-                origin_x: f32_at(20),
-                origin_y: f32_at(24),
-                data: payload[COSTMAP_HEADER_LEN..].to_vec(),
+                size_x: msg.size_x,
+                size_y: msg.size_y,
+                resolution: msg.resolution_m,
+                origin_x: msg.origin_x,
+                origin_y: msg.origin_y,
+                data: msg.data.to_vec(),
             },
         ))
     }
@@ -243,6 +228,7 @@ fn draw_polyline(map: &mut Costmap, line: &[(f32, f32)], width: f32, cost: u8) {
 
 #[cfg(test)]
 mod tests {
+    use prost::Message;
     use super::*;
 
     fn straight(left: f32) -> GroundLane {
@@ -300,19 +286,19 @@ mod tests {
     fn wire_roundtrip() {
         let map = builder().build(&[straight(1.75)]);
         let bytes = map.encode(12_000_000_345);
-        assert_eq!(bytes.len(), COSTMAP_HEADER_LEN + 300 * 300);
         assert_eq!(Costmap::decode(&bytes).unwrap(), (12_000_000_345, map));
     }
 
     #[test]
-    fn header_matches_costmap_planner_rust() {
-        // Offsets decode_costmap in costmap_planner_rs/src/extract.rs reads.
+    fn header_is_an_occupancy_grid() {
         let map = builder().build(&[]);
-        let b = map.encode(0);
-        let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
-        let f32_at = |o: usize| f32::from_le_bytes(b[o..o + 4].try_into().unwrap());
-        assert_eq!((u32_at(8), u32_at(12)), (map.size_x, map.size_y)); // cols, rows
-        assert_eq!((f32_at(16), f32_at(20), f32_at(24)), (map.resolution, map.origin_x, map.origin_y));
-        assert_eq!(&b[32..], &map.data[..]);
+        let msg = cev_interfaces::OccupancyGrid::decode(map.encode(0).as_slice()).unwrap();
+        assert_eq!((msg.size_x, msg.size_y), (map.size_x, map.size_y));
+        assert_eq!(
+            (msg.resolution_m, msg.origin_x, msg.origin_y),
+            (map.resolution, map.origin_x, map.origin_y)
+        );
+        assert_eq!(msg.header.unwrap().frame_id, FRAME);
+        assert_eq!(&msg.data[..], &map.data[..]);
     }
 }

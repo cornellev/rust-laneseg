@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use clrnet_lane::{
     config::Config,
-    costmap::COSTMAP_ENCODING,
     model::ClrnetOnnx,
     pipeline::LanePipeline,
     zed_frame::{DEPTH_KEY_EXPR, IMAGE_KEY_EXPR, decode_depth_frame, decode_image_frame},
@@ -59,7 +58,6 @@ fn main() -> Result<()> {
         .map_err(|e| anyhow::anyhow!("subscribe {DEPTH_KEY_EXPR}: {e}"))?;
     let publisher = session
         .declare_publisher(config.zenoh.costmap_key.clone())
-        .encoding(COSTMAP_ENCODING)
         .congestion_control(CongestionControl::Drop)
         .wait()
         .map_err(|e| anyhow::anyhow!("declare costmap publisher: {e}"))?;
